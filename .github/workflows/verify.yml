@@ -1,0 +1,121 @@
+name: athena-verify
+
+# Compute verification for Hippocrates Athena debate claims.
+#
+# SECURITY MODEL (read verification/README.md before changing triggers):
+# - NEVER add pull_request_target, and never auto-run code from fork PRs.
+#   Submitted code only runs after a maintainer merges the request file into
+#   main (push), on the schedule, or by manual dispatch by a maintainer.
+# - No secrets are used or needed. Token permissions are read-only.
+# - Citation job: network on, submitted code is never executed.
+# - Code job: submitted Python runs in a --network none container.
+#   (The runner VM itself has network; the container does not.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: "Request file under verification/requests/ (blank = all queued, max 20)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "verification/requests/**.json"
+  schedule:
+    - cron: "17 */6 * * *"   # queue sweep every 6 hours, not continuous
+
+permissions:
+  contents: read
+
+concurrency:
+  group: athena-verify
+  cancel-in-progress: false   # queue, do not kill a verification mid-run
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: pick
+        env:
+          REQUEST: ${{ inputs.request }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          req = os.environ.get("REQUEST", "").strip()
+          files = [req] if req else sorted(
+              str(p) for p in pathlib.Path("verification/requests").glob("*.json"))
+          files = files[:20]              # hard queue cap per run
+          for f in files:
+              assert f.startswith("verification/requests/") and f.endswith(".json"), f
+              assert pathlib.Path(f).stat().st_size <= 262_144, f  # 256 KB cap
+          print("matrix=" + json.dumps(files))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=" + json.dumps(files) + "\n")
+          PY
+
+  citations:
+    needs: select
+    if: needs.select.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 2                 # be polite to Crossref / Europe PMC
+      matrix:
+        request: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Citation identity / quote / retraction check (no code execution)
+        run: |
+          mkdir -p verification/results
+          python3 verification/verify.py "${{ matrix.request }}" \
+            --mode citation \
+            --out "verification/results/$(basename '${{ matrix.request }}' .json).citations.json" \
+            || echo "citation check reported failures (recorded in result file)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: citations-${{ hashFiles(matrix.request) }}
+          path: verification/results/
+          retention-days: 14
+
+  code-rerun:
+    needs: select
+    if: needs.select.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        request: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pre-pull sandbox image (before any submitted code runs)
+        run: docker pull python:3.12-slim
+      - name: Re-run submitted Python 3x in network-isolated container
+        # verify.py runs: docker run --network none --read-only
+        #   --cap-drop ALL --security-opt no-new-privileges
+        #   --pids-limit 64 --memory 512m --cpus 1, 60s timeout per run.
+        # No secrets in env; GITHUB_TOKEN is not passed into the container.
+        run: |
+          mkdir -p verification/results
+          python3 verification/verify.py "${{ matrix.request }}" \
+            --mode code --runner docker --runs 3 --timeout 60 \
+            --out "verification/results/$(basename '${{ matrix.request }}' .json).code.json" \
+            || echo "code check reported failures (recorded in result file)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-${{ hashFiles(matrix.request) }}
+          path: verification/results/
+          retention-days: 14
